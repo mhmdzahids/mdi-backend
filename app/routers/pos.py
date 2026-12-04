@@ -631,6 +631,12 @@ async def list_orders(
     res = await db.execute(stmt)
     orders = res.scalars().all()
 
+    pids = {it.product_id for o in orders for it in o.items if it.product_id}
+    spec_map: Dict[str, Optional[str]] = {}
+    if pids:
+        p_res = await db.execute(select(Product.id, Product.spec).where(Product.id.in_(pids)))
+        spec_map = {row[0]: row[1] for row in p_res.all()}
+
     result = []
     for o in orders:
         result.append({
@@ -653,6 +659,7 @@ async def list_orders(
                     "id": it.id,
                     "product_id": it.product_id,
                     "product_name": it.product_name,
+                    "spec": spec_map.get(it.product_id),
                     "qty_ordered": it.qty_ordered,
                     "qty_scanned": it.qty_scanned,
                     "unit_price": it.unit_price,
