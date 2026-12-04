@@ -1140,7 +1140,7 @@ async def get_daily_pos_summary(
     orders = res.scalars().all()
 
     total_revenue = sum(o.total_amount for o in orders)
-    total_packs = sum(o.total_scanned for o in orders)
+    total_packs = sum((o.total_items or o.total_scanned or 0) for o in orders)
     total_transactions = len(orders)
 
     # Breakdown per Channel
