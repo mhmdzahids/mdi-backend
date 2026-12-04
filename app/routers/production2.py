@@ -11,7 +11,7 @@ def today_wib() -> str:
     return datetime.now(WIB).strftime("%Y%m%d")
 
 from ..database import get_db
-from ..auth import require_division, get_current_user
+from ..auth import require_division, get_current_user, ensure_pic_override
 from ..models import LotTracking, CustodyTransferLog, DiscrepancyLog, MaterialUsage
 from ..schemas import (
     LotResponse,
@@ -111,9 +111,10 @@ async def receive_material(
     current_user: Dict[str, Any] = Depends(require_division(["CETAK", "ASSEMBLY", "PACKING", "FINISHING"]))
 ):
     """
-    Operator Produksi 2 men-scan QR fisik Adonan, Kulit, atau Saos
-    untuk menerima tanggung jawab fisik di Bagian Cetak atau Finishing.
+    Override manual PIC untuk menerima bahan Produksi 2 tanpa kamera.
+    Karyawan biasa wajib menggunakan fitur Scan In kamera (/api/v1/scan/process).
     """
+    ensure_pic_override(current_user)
     clean_code = payload.lot_code.strip().upper()
 
     query = select(LotTracking).where(LotTracking.lot_qr_code == clean_code)
@@ -202,8 +203,9 @@ async def receive_material_batch(
     current_user: Dict[str, Any] = Depends(require_division(["CETAK", "ASSEMBLY", "PACKING", "FINISHING"]))
 ):
     """
-    Penerimaan rombongan bahan masuk sekaligus dalam 1 transaksi atomic.
+    Penerimaan rombongan bahan masuk sekaligus (khusus override PIC).
     """
+    ensure_pic_override(current_user)
     if not payload.lot_codes:
         raise HTTPException(status_code=400, detail="Daftar lot tidak boleh kosong.")
 
@@ -479,9 +481,10 @@ async def dispatch_to_freezer(
     current_user: Dict[str, Any] = Depends(require_division(["CETAK", "ASSEMBLY", "PACKING"]))
 ):
     """
-    Kirim / konfirmasi fisik produk jadi masuk ke gudang freezer.
+    Kirim / konfirmasi fisik produk jadi masuk ke gudang freezer (override manual PIC).
     Status berubah menjadi IN_FREEZER_STORAGE dan stok otomatis aktif di POS.
     """
+    ensure_pic_override(current_user)
     if not payload.lot_codes:
         raise HTTPException(status_code=400, detail="Daftar lot produk jadi tidak boleh kosong.")
 
@@ -532,9 +535,10 @@ async def dispatch_direct_distribution(
     current_user: Dict[str, Any] = Depends(require_division(["PACKING", "GUDANG", "SALES", "DISTRIBUTION"]))
 ):
     """
-    Kirim produk jadi langsung ke distribusi / kurir / outlet hari ini.
+    Kirim produk jadi langsung ke distribusi / kurir / outlet hari ini (override manual PIC).
     Status berubah menjadi DISTRIBUTED dan tidak masuk ke stok freezer.
     """
+    ensure_pic_override(current_user)
     if not payload.lot_codes:
         raise HTTPException(status_code=400, detail="Daftar lot produk jadi tidak boleh kosong.")
 
@@ -585,14 +589,16 @@ async def verify_packing(
     current_user: Dict[str, Any] = Depends(require_division(["PACKING"]))
 ):
     """
-    Scan 1 oleh Checker Packing:
-    Mencatat laporan hasil produksi harian. Status menjadi PACKED_VERIFIED.
-    PENTING: Tidak menambah/update stok di sistem POS.
+    Verifikasi packing:
+    - 1 QR: dipanggil saat karyawan Packing scan QR kemasan via kamera.
+    - Batch (> 1 QR): khusus override manual PIC / Supervisor.
     """
     if not payload.lot_codes:
         raise HTTPException(status_code=400, detail="Daftar lot produk jadi tidak boleh kosong.")
 
     clean_codes = [c.strip().upper() for c in payload.lot_codes if c.strip()]
+    if len(clean_codes) > 1:
+        ensure_pic_override(current_user)
     query = select(LotTracking).where(LotTracking.lot_qr_code.in_(clean_codes))
     result = await db.execute(query)
     lots = result.scalars().all()
@@ -639,14 +645,16 @@ async def receive_sales_stock(
     current_user: Dict[str, Any] = Depends(require_division(["GUDANG", "SALES"]))
 ):
     """
-    Scan 2 oleh Bagian Penjualan / Toko / Kasir:
-    Mengonfirmasi fisik barang yang diterima dari dapur produksi.
-    Status menjadi IN_SALES_STOCK dan stok siap jual di POS aktif.
+    Konfirmasi terima stok penjualan:
+    - 1 QR: dipanggil saat operator gudang/sales scan QR produk via kamera.
+    - Batch (> 1 QR): khusus override manual PIC / Supervisor.
     """
     if not payload.lot_codes:
         raise HTTPException(status_code=400, detail="Daftar lot produk jadi tidak boleh kosong.")
 
     clean_codes = [c.strip().upper() for c in payload.lot_codes if c.strip()]
+    if len(clean_codes) > 1:
+        ensure_pic_override(current_user)
     query = select(LotTracking).where(LotTracking.lot_qr_code.in_(clean_codes))
     result = await db.execute(query)
     lots = result.scalars().all()
@@ -1164,7 +1172,7 @@ async def adjust_material_stock(
 async def record_material_usage(
     payload: MaterialUsageRecordRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: Dict[str, Any] = Depends(require_division(["CETAK", "ASSEMBLY", "PACKING", "DAGING", "BUMBU", "MEAT_MIXING", "KULIT"]))
+    current_user: Dict[str, Any] = Depends(require_division(["CETAK", "ASSEMBLY", "PACKING", "FINISHING", "DAGING", "BUMBU", "MEAT_MIXING", "KULIT", "SAOS", "SAUCE"]))
 ):
     """
     Mencatat penggunaan bahan secara riil dengan model 3-Metrik:
@@ -1198,6 +1206,10 @@ async def record_material_usage(
             mat_type = "KULIT"
         elif "DAGING" in (lot.lot_type or "").upper() or "DG-" in clean_code:
             mat_type = "DAGING"
+        elif "SAOS" in (lot.lot_type or "").upper() or "SA-" in clean_code:
+            mat_type = "SAOS"
+        elif "KEMASAN" in (lot.lot_type or "").upper() or "KM-" in clean_code:
+            mat_type = "KEMASAN"
         else:
             mat_type = lot.lot_type or "BAHAN"
 
@@ -1232,6 +1244,15 @@ async def record_material_usage(
                 elif "WRAPPER" in (lot.current_station or "") or "WRAPPER" in (lot.current_status or ""):
                     lot.current_status = "READY_IN_WRAPPER_STATION"
                     lot.current_station = "WRAPPER_STATION"
+                elif "SAUCE" in (lot.current_station or "") or "SAUCE" in (lot.current_status or ""):
+                    lot.current_status = "READY_IN_SAUCE_STATION"
+                    lot.current_station = "SAUCE_STATION"
+                elif "FINISHING" in (lot.current_station or "") or "PACKING" in (lot.current_station or "") or "FINISHING" in (lot.current_status or ""):
+                    lot.current_status = "IN_FINISHING_STATION"
+                    lot.current_station = "FINISHING_STATION"
+                elif "ASSEMBLY" in (lot.current_station or "") or "CETAK" in (lot.current_station or "") or "ASSEMBLY" in (lot.current_status or ""):
+                    lot.current_status = "IN_ASSEMBLY_STATION"
+                    lot.current_station = "ASSEMBLY_STATION"
                 elif "MEAT" in (lot.current_station or "") or "MEAT" in (lot.current_status or "") or "MIXING" in (lot.current_status or ""):
                     lot.current_status = "IN_MEAT_MIXING_STATION"
                     lot.current_station = "MEAT_STATION"
@@ -1242,6 +1263,8 @@ async def record_material_usage(
             lot.current_station or
             ("SEASONING_STATION" if "SEASONING" in (lot.current_status or "")
              else "WRAPPER_STATION" if "WRAPPER" in (lot.current_status or "")
+             else "SAUCE_STATION" if "SAUCE" in (lot.current_status or "")
+             else "FINISHING_STATION" if ("FINISHING" in (lot.current_status or "") or "PACKING" in (lot.current_status or ""))
              else "MEAT_STATION" if ("MEAT" in (lot.current_status or "") or "MIXING" in (lot.current_status or ""))
              else "ASSEMBLY_STATION")
         )
@@ -1250,7 +1273,7 @@ async def record_material_usage(
             lot_qr_code=lot.lot_qr_code,
             material_type=mat_type,
             station_id=target_station_id,
-            usage_date=datetime.utcnow().date(),
+            usage_date=datetime.now(WIB).date(),
             initial_quantity=sent,
             quantity_used=used,
             remaining_quantity=sisa,

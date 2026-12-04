@@ -149,21 +149,21 @@ async def seed_rbac_data(session: AsyncSession) -> dict:
     # 5. Migrasi 16 Akun Legacy dari ACCOUNTS
     legacy_role_mapping = {
         "opr_daging": ["Produksi Giling & Mix"],
-        "pic_daging": ["Produksi Giling & Mix", "Viewer"],
+        "pic_daging": ["Produksi Giling & Mix"],
         "opr_bumbu": ["Produksi Bumbu"],
-        "pic_bumbu": ["Produksi Bumbu", "Viewer"],
+        "pic_bumbu": ["Produksi Bumbu"],
         "opr_kulit": ["Produksi Kulit Pangsit"],
-        "pic_kulit": ["Produksi Kulit Pangsit", "Viewer"],
+        "pic_kulit": ["Produksi Kulit Pangsit"],
         "opr_saos": ["Produksi Saos"],
-        "pic_saos": ["Produksi Saos", "Viewer"],
+        "pic_saos": ["Produksi Saos"],
         "opr_cetak": ["Meja Cetak"],
-        "pic_cetak": ["Meja Cetak", "Viewer"],
+        "pic_cetak": ["Meja Cetak"],
         "opr_packing": ["Meja Packing"],
-        "pic_packing": ["Meja Packing", "Viewer"],
+        "pic_packing": ["Meja Packing"],
         "opr_gudang": ["Gudang / Penerima Barang"],
-        "pic_gudang": ["Gudang / Penerima Barang", "Viewer"],
+        "pic_gudang": ["Gudang / Penerima Barang"],
         "opr_kasir": ["Kasir"],
-        "pic_kasir": ["PIC Kasir", "Viewer"],
+        "pic_kasir": ["PIC Kasir"],
         "ppic_ayu": ["PPIC"],
         "supervisor": [
             "PPIC", "Viewer", "Produksi Giling & Mix", "Produksi Bumbu",
@@ -210,10 +210,17 @@ async def seed_rbac_data(session: AsyncSession) -> dict:
             session.add(new_user)
             report["users_migrated"] += 1
         else:
-            # Perbarui data jika belum punya role
+            # Perbarui data jika belum punya role; cabut Viewer dari akun pic_* agar hanya fokus pada divisinya
+            target_roles = legacy_role_mapping.get(username, ["Viewer"])
             if not existing_user.roles:
-                target_roles = legacy_role_mapping.get(username, ["Viewer"])
                 existing_user.roles = [existing_roles[r] for r in target_roles if r in existing_roles]
+            elif username.startswith("pic_"):
+                if any(r.name == "Viewer" for r in existing_user.roles):
+                    existing_user.roles = [r for r in existing_user.roles if r.name != "Viewer"]
+                for r_name in target_roles:
+                    role_obj = existing_roles.get(r_name)
+                    if role_obj and role_obj not in existing_user.roles:
+                        existing_user.roles.append(role_obj)
 
     await session.commit()
     return report

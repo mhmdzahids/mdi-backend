@@ -542,11 +542,12 @@ SYSTEM_ROLE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         ]
     },
     "PIC Kasir": {
-        "description": "Supervisor kasir, rekap omzet harian POS, rekonsiliasi kas (Z-Report), audit penjualan lintas channel, serta wewenang pengaturan harga dan diskon produk.",
+        "description": "Kepala kasir untuk rekap omzet POS, atur harga, diskon, dan promo.",
         "is_system": True,
         "permissions": [
             "pos:view", "pos:operate", "pos:manage_orders", "pos:view_revenue",
-            "freezer_sales:view", "freezer_sales:update", "freezer_sales:view_price", "freezer_sales:edit_price",
+            "freezer_sales:update", "freezer_sales:view_price", "freezer_sales:edit_price",
+            "promotions:view", "promotions:manage",
             "profile:view", "profile:change_password"
         ]
     },

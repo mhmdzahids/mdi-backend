@@ -448,6 +448,19 @@ class Banner(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class StorePaymentSetting(Base):
+    __tablename__ = "store_payment_settings"
+
+    id = Column(Integer, primary_key=True, default=1)
+    qris_image_url = Column(String(255), nullable=True)
+    bank_accounts_json = Column(Text, default="[]", nullable=False)
+    store_address = Column(String(255), nullable=True)
+    store_phone = Column(String(60), nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_by = Column(String(100), nullable=True)
+
+
+
 
 
 

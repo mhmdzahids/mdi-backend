@@ -35,6 +35,8 @@ def normalize_station_id(station_id: Optional[str]) -> str:
         return "ASSEMBLY_STATION"
     if s in ["FINISHING", "PACKING", "FINISHING_STATION", "PACKING_STATION"]:
         return "FINISHING_STATION"
+    if s in ["SALES", "GUDANG", "PRODUCTS", "POS", "SALES_STATION", "GUDANG_STATION", "FREEZER_STORAGE"]:
+        return "SALES_STATION"
     return s
 
 
@@ -82,6 +84,11 @@ def get_station_for_lot(lot: LotTracking) -> str:
     """
     qr = (lot.lot_qr_code or "").upper()
     lot_type = (lot.lot_type or "").upper()
+
+    if qr.startswith("OUT-"):
+        if lot.current_station and lot.current_station != "INBOUND":
+            return normalize_station_id(lot.current_station)
+        return "INBOUND"
 
     if lot_type == "SAOS" or qr.startswith("SS-") or qr.startswith("SA-"):
         return "SAUCE_STATION"
@@ -229,16 +236,163 @@ async def execute_scan_transition(
     lot_type = (lot.lot_type or "").upper().strip()
     is_meat_adonan = lot_type in ["ADONAN", "DAGING"]
     is_bumbu = lot_type == "BUMBU"
+    is_out_raw = clean_code.startswith("OUT-")
+    is_fg = lot_type in ["FG_MIKA", "FG_VAKUM"] or clean_code.startswith("FG-")
 
     # Validasi kepemilikan divisi dan tipe lot
     clean_intent = (intent or "").strip().upper() if intent else None
+
+    # Bahan baku kiriman logistik PPIC (OUT-*) tidak dapat di-Scan Out ke divisi lain
+    if is_out_raw and clean_intent == "SCAN_OUT":
+        raise HTTPException(
+            status_code=400,
+            detail="Bahan baku kiriman logistik (OUT-...) hanya untuk Scan In & catat pemakaian, tidak dapat di-Scan Out."
+        )
+
+    # ========================================================
+    # ATURAN KHUSUS PRODUK JADI (FG-MIKA / FG-VAKUM)
+    # ========================================================
+    if is_fg:
+        if op_st == "FINISHING_STATION":
+            if lot.current_status == "PACKED_VERIFIED":
+                return {
+                    "success": True,
+                    "is_duplicate": True,
+                    "lot_code": clean_code,
+                    "action": "SCAN_IN",
+                    "previous_status": lot.current_status,
+                    "current_status": lot.current_status,
+                    "normalized_status": "DITERIMA",
+                    "mode": await get_effective_scan_mode(db, "FINISHING_STATION"),
+                    "message": f"Produk {clean_code} sudah diverifikasi packing. Menunggu diterima toko.",
+                    "semantic_variant": "info",
+                    "can_undo": False
+                }
+            if lot.current_status in ["IN_SALES_STOCK", "IN_FREEZER_STORAGE"]:
+                return {
+                    "success": True,
+                    "is_duplicate": True,
+                    "lot_code": clean_code,
+                    "action": "SCAN_IN",
+                    "previous_status": lot.current_status,
+                    "current_status": lot.current_status,
+                    "normalized_status": "DITERIMA",
+                    "mode": await get_effective_scan_mode(db, "FINISHING_STATION"),
+                    "message": f"Produk {clean_code} sudah diterima bagian penjualan.",
+                    "semantic_variant": "info",
+                    "can_undo": False
+                }
+            prev_status = lot.current_status
+            new_status = "PACKED_VERIFIED"
+            lot.current_status = new_status
+            lot.current_station = "PACKING_STATION"
+            feedback_message = f"Laporan packing {clean_code} tercatat (belum masuk POS)."
+            scan_event = ScanEvent(
+                lot_qr_code=lot.lot_qr_code,
+                station_id=operator_station_id,
+                user_id=user_id,
+                action="SCAN_IN",
+                mode_applied="1X",
+                previous_status=prev_status,
+                new_status=new_status,
+                notes=notes or feedback_message
+            )
+            custody_log = CustodyTransferLog(
+                lot_qr_code=lot.lot_qr_code,
+                action_type="PACKING_VERIFIED",
+                station_id="PACKING_STATION",
+                target_station=None,
+                user_id=user_id,
+                user_role_active=user_role,
+                notes=notes or feedback_message
+            )
+            db.add(scan_event)
+            db.add(custody_log)
+            await db.commit()
+            await db.refresh(lot)
+            return {
+                "success": True,
+                "is_duplicate": False,
+                "lot_code": clean_code,
+                "action": "SCAN_IN",
+                "previous_status": prev_status,
+                "current_status": new_status,
+                "normalized_status": "DITERIMA",
+                "mode": "1X",
+                "message": feedback_message,
+                "semantic_variant": "success",
+                "can_undo": True,
+                "undo_expires_in_sec": 15
+            }
+        elif op_st == "SALES_STATION":
+            if lot.current_status in ["IN_SALES_STOCK", "IN_FREEZER_STORAGE"]:
+                return {
+                    "success": True,
+                    "is_duplicate": True,
+                    "lot_code": clean_code,
+                    "action": "SCAN_IN",
+                    "previous_status": lot.current_status,
+                    "current_status": lot.current_status,
+                    "normalized_status": "DITERIMA",
+                    "mode": "1X",
+                    "message": f"Produk {clean_code} sudah aktif di stok POS.",
+                    "semantic_variant": "info",
+                    "can_undo": False
+                }
+            prev_status = lot.current_status
+            new_status = "IN_SALES_STOCK"
+            lot.current_status = new_status
+            lot.current_station = "SALES_STATION"
+            feedback_message = f"Produk {clean_code} diterima di Penjualan. Stok POS aktif."
+            scan_event = ScanEvent(
+                lot_qr_code=lot.lot_qr_code,
+                station_id=operator_station_id,
+                user_id=user_id,
+                action="SCAN_IN",
+                mode_applied="1X",
+                previous_status=prev_status,
+                new_status=new_status,
+                notes=notes or feedback_message
+            )
+            custody_log = CustodyTransferLog(
+                lot_qr_code=lot.lot_qr_code,
+                action_type="SALES_CONFIRMED",
+                station_id="SALES_STATION",
+                target_station=None,
+                user_id=user_id,
+                user_role_active=user_role,
+                notes=notes or feedback_message
+            )
+            db.add(scan_event)
+            db.add(custody_log)
+            await db.commit()
+            await db.refresh(lot)
+            return {
+                "success": True,
+                "is_duplicate": False,
+                "lot_code": clean_code,
+                "action": "SCAN_IN",
+                "previous_status": prev_status,
+                "current_status": new_status,
+                "normalized_status": "DITERIMA",
+                "mode": "1X",
+                "message": feedback_message,
+                "semantic_variant": "success",
+                "can_undo": True,
+                "undo_expires_in_sec": 15
+            }
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="QR ini bukan untuk bagian ini (jenis: Kemasan produk jadi)."
+            )
 
     # ========================================================
     # ATURAN KHUSUS STASIUN DAGING & MIXER (MEAT_STATION)
     # ========================================================
     if op_st == "MEAT_STATION":
-        # 1. Jenis lain (kulit, saos, kemasan produk jadi, dll) ditolak untuk kedua niat
-        if not (is_meat_adonan or is_bumbu):
+        # 1. Jenis lain (kulit, saos, kemasan produk jadi, dll) ditolak kecuali kiriman OUT-* ke MEAT_STATION
+        if not (is_meat_adonan or is_bumbu or (is_out_raw and (target_st == "MEAT_STATION" or origin_st == "MEAT_STATION"))):
             jenis_label = "lain"
             if lot_type == "KULIT":
                 jenis_label = "Kulit"

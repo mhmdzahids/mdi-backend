@@ -528,6 +528,46 @@ def require_ppic():
     return ppic_checker
 
 
+def is_pic_or_supervisor(user: Dict[str, Any]) -> bool:
+    """
+    Memeriksa apakah user berwenang melakukan aksi manual override (PIC Divisi, PPIC, Supervisor, Admin).
+    Karyawan operator biasa (OPR-*) mengembalikan False dan wajib melalui alur Scan In / Scan Out.
+    """
+    if not user:
+        return False
+    if is_global_supervisor(user):
+        return True
+
+    role = (user.get("role") or "").upper()
+    op_id = (user.get("operator_id") or "").upper()
+    sub = (user.get("sub") or user.get("username") or "").lower()
+
+    if role in ["STAKEHOLDER", "SUPERVISOR", "ADMIN", "SUPERADMIN", "MANAGER", "PPIC"]:
+        return True
+    if op_id.startswith(("PIC-", "PPIC-", "STK-")):
+        return True
+    if sub.startswith("pic_"):
+        return True
+    return False
+
+
+def ensure_pic_override(user: Dict[str, Any]) -> None:
+    """Menolak karyawan biasa yang mencoba memanggil endpoint manual override tanpa scan."""
+    if not is_pic_or_supervisor(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Akses ditolak: Karyawan biasa wajib menggunakan fitur Scan In / Scan Out. Override manual hanya untuk PIC atau Supervisor."
+        )
+
+
+def require_pic_or_supervisor():
+    """Hanya PIC Divisi, PPIC, atau Supervisor yang diizinkan melakukan aksi manual override tanpa kamera."""
+    async def pic_checker(current_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        ensure_pic_override(current_user)
+        return current_user
+    return pic_checker
+
+
 def require_division(allowed_keywords: list):
     """
     Validasi akses divisi:

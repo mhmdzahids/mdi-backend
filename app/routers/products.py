@@ -185,7 +185,7 @@ async def list_products(
 async def get_product_detail(
     product_id: str,
     db: AsyncSession = Depends(get_db),
-    current_user: Dict[str, Any] = Depends(require_permission("freezer_sales:view"))
+    current_user: Dict[str, Any] = Depends(require_any_permission("freezer_sales:view", "freezer_sales:update", "freezer_sales:edit_price"))
 ):
     """Detail satu produk katalog."""
     res = await db.execute(select(Product).where(Product.id == product_id))

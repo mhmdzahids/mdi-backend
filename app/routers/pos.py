@@ -6,6 +6,9 @@ dan penerimaan order e-commerce dari website eksternal melalui API Key.
 """
 
 import hashlib
+import io
+import json
+import os
 import secrets
 import uuid
 import logging
@@ -14,7 +17,8 @@ from datetime import datetime, timezone, date
 logger = logging.getLogger(__name__)
 from typing import List, Optional, Dict, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Header, Query, Request, status
+from fastapi import APIRouter, Depends, File, HTTPException, Header, Query, Request, UploadFile, status
+from PIL import Image
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, func, and_, or_, desc
@@ -29,6 +33,7 @@ from app.models import (
     Product,
     LotTracking,
     CustodyTransferLog,
+    StorePaymentSetting,
     User
 )
 from app.auth import get_current_user
@@ -94,8 +99,10 @@ class CreateQueueOrderRequest(BaseModel):
     order_no: str # misal "SPF-8821" atau "GRB-129"
     channel: str = "SHOPEEFOOD" # SHOPEEFOOD, GOFOOD, GRABFOOD, OFFLINE, WEBSITE
     customer_name: Optional[str] = None
-    payment_method: str = "EXTERNAL_PAID" # EXTERNAL_PAID, CASH, QRIS, TRANSFER
+    payment_method: str = "EXTERNAL_PAID" # EXTERNAL_PAID, CASH, QRIS, TRANSFER, UNPAID
+    amount_paid: Optional[int] = None
     items: List[DirectOrderItem]
+    scanned_lots: List[DirectScannedLot] = []
     notes: Optional[str] = None
 
 class ExternalWebOrderItem(BaseModel):
@@ -112,6 +119,18 @@ class ExternalWebOrderRequest(BaseModel):
 
 class CreateApiKeyRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=100)
+
+
+class BankAccountItem(BaseModel):
+    bank_name: str = Field(..., min_length=1, max_length=60)
+    account_number: str = Field(..., min_length=1, max_length=60)
+    account_name: str = Field(..., min_length=1, max_length=100)
+
+
+class UpdatePaymentSettingsRequest(BaseModel):
+    bank_accounts: List[BankAccountItem] = Field(default_factory=list)
+    store_address: Optional[str] = Field(default=None, max_length=255)
+    store_phone: Optional[str] = Field(default=None, max_length=60)
 
 
 # ==========================================
@@ -232,6 +251,73 @@ async def scan_lot(
 # 2. DIRECT CHECKOUT (PENJUALAN OFFLINE)
 # ==========================================
 
+async def _validate_and_bind_scanned_lots(
+    db: AsyncSession,
+    order_id: str,
+    scanned_lots: List[DirectScannedLot],
+    order_items_by_pid: Dict[str, List[POSOrderItem]],
+    actor_username: str,
+    note_text: str,
+    now: datetime
+) -> int:
+    """Validasi daftar QR lot dan ikat ke order beserta status LotTracking & CustodyTransferLog."""
+    if not scanned_lots:
+        return 0
+
+    lot_codes = [s.lot_qr_code for s in scanned_lots]
+    if len(lot_codes) != len(set(lot_codes)):
+        raise HTTPException(status_code=400, detail="Terdapat kode QR kemasan duplikat dalam daftar scan.")
+
+    l_stmt = select(LotTracking).where(LotTracking.lot_qr_code.in_(lot_codes))
+    l_res = await db.execute(l_stmt)
+    lots_map = {l.lot_qr_code: l for l in l_res.scalars().all()}
+
+    bound_count = 0
+    for s in scanned_lots:
+        lot = lots_map.get(s.lot_qr_code)
+        if not lot:
+            raise HTTPException(status_code=400, detail=f"Kemasan '{s.lot_qr_code}' tidak ditemukan di sistem.")
+        if lot.current_status == "SOLD":
+            raise HTTPException(status_code=400, detail=f"Kemasan '{s.lot_qr_code}' sudah berstatus TERJUAL.")
+        if lot.current_status == "VOID":
+            raise HTTPException(status_code=400, detail=f"Kemasan '{s.lot_qr_code}' berstatus VOID.")
+
+        matched_item = next(
+            (it for it in order_items_by_pid.get(s.product_id, []) if it.qty_scanned < it.qty_ordered),
+            None
+        )
+        if not matched_item:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Kemasan '{s.lot_qr_code}' melebihi jumlah item '{s.product_id}' pada pesanan."
+            )
+
+        matched_item.qty_scanned += 1
+        bound_count += 1
+        lot.current_status = "SOLD"
+        lot.current_station = "CUSTOMER"
+
+        db.add(CustodyTransferLog(
+            lot_qr_code=lot.lot_qr_code,
+            action_type="POS_SALE_DISPATCH",
+            station_id="SALES_STATION",
+            target_station="CUSTOMER",
+            user_id=actor_username or "KASIR",
+            user_role_active="CASHIER",
+            notes=note_text
+        ))
+        db.add(POSOrderScannedLot(
+            order_id=order_id,
+            lot_qr_code=lot.lot_qr_code,
+            product_id=s.product_id,
+            product_name=s.product_name or matched_item.product_name or s.product_id,
+            scanned_at=now,
+            scanned_by=actor_username
+        ))
+
+    return bound_count
+
+
 @router.post("/orders/direct")
 async def direct_checkout(
     payload: DirectCheckoutRequest,
@@ -269,11 +355,13 @@ async def direct_checkout(
         total_items += item.qty
 
     total_amount = computed_total
-    total_scanned = len(payload.scanned_lots)
 
-    # 1.b. Validasi Pembayaran QRIS / VA ke Paywuz & Anti-Replay
+    # 1.b. Validasi Pembayaran QRIS / VA ke Paywuz & Anti-Replay (kecuali QRIS Statis Toko)
     pay_method = (payload.payment_method or "CASH").upper()
-    if pay_method in ["QRIS", "VA"]:
+    is_static_store_qris = pay_method == "QRIS" and payload.payment_ref == "QRIS-TOKO"
+    stored_payment_ref = f"QRIS-TOKO-{order_id}" if is_static_store_qris else payload.payment_ref
+
+    if pay_method in ["QRIS", "VA"] and not is_static_store_qris:
         if not payload.payment_ref:
             raise HTTPException(
                 status_code=400,
@@ -313,21 +401,7 @@ async def direct_checkout(
                 detail="Gagal memverifikasi status pembayaran dari payment gateway."
             )
 
-    # 2. Verifikasi seluruh scanned lots agar tidak ada yang double-sold
-    lot_codes = [s.lot_qr_code for s in payload.scanned_lots]
-    if lot_codes:
-        l_stmt = select(LotTracking).where(LotTracking.lot_qr_code.in_(lot_codes))
-        l_res = await db.execute(l_stmt)
-        lots_map = {l.lot_qr_code: l for l in l_res.scalars().all()}
-
-        for s in payload.scanned_lots:
-            lot = lots_map.get(s.lot_qr_code)
-            if not lot:
-                raise HTTPException(status_code=400, detail=f"Kemasan '{s.lot_qr_code}' tidak ditemukan di sistem.")
-            if lot.current_status == "SOLD":
-                raise HTTPException(status_code=400, detail=f"Kemasan '{s.lot_qr_code}' sudah berstatus TERJUAL.")
-
-    # 3. Buat POSOrder
+    # 2. Buat POSOrder & items lalu ikat scanned lots
     order = POSOrder(
         id=order_id,
         order_no=order_id,
@@ -335,11 +409,11 @@ async def direct_checkout(
         customer_name=payload.customer_name or "Walk-in",
         status="COMPLETED",
         total_items=total_items,
-        total_scanned=total_scanned,
+        total_scanned=0,
         total_amount=total_amount,
-        payment_method=payload.payment_method.upper(),
+        payment_method=pay_method,
         amount_paid=payload.amount_paid or total_amount,
-        payment_ref=payload.payment_ref,
+        payment_ref=stored_payment_ref,
         cashier_id=str(current_user.get("id") or current_user.get("username")),
         cashier_name=current_user.get("full_name") or current_user.get("username"),
         notes=payload.notes,
@@ -349,46 +423,29 @@ async def direct_checkout(
     db.add(order)
     await db.flush()
 
-    # 4. Tambahkan items
+    items_by_pid: Dict[str, List[POSOrderItem]] = {}
     for item in payload.items:
         order_item = POSOrderItem(
             order_id=order.id,
             product_id=item.product_id,
             product_name=item.product_name,
             qty_ordered=item.qty,
-            qty_scanned=item.qty,
+            qty_scanned=0,
             unit_price=item.price,
             subtotal=item.qty * item.price
         )
         db.add(order_item)
+        items_by_pid.setdefault(item.product_id, []).append(order_item)
 
-    # 5. Potong status stok di LotTracking & catat CustodyTransferLog
-    for s in payload.scanned_lots:
-        lot = lots_map.get(s.lot_qr_code)
-        if lot:
-            lot.current_status = "SOLD"
-            lot.current_station = "CUSTOMER"
-
-            transfer_log = CustodyTransferLog(
-                lot_qr_code=lot.lot_qr_code,
-                action_type="POS_SALE_DISPATCH",
-                station_id="SALES_STATION",
-                target_station="CUSTOMER",
-                user_id=current_user.get("username") or "KASIR",
-                user_role_active="CASHIER",
-                notes=f"Penjualan langsung #{order.order_no} ({order.payment_method})"
-            )
-            db.add(transfer_log)
-
-            scanned_record = POSOrderScannedLot(
-                order_id=order.id,
-                lot_qr_code=lot.lot_qr_code,
-                product_id=s.product_id,
-                product_name=s.product_name or s.product_id,
-                scanned_at=now,
-                scanned_by=current_user.get("username")
-            )
-            db.add(scanned_record)
+    order.total_scanned = await _validate_and_bind_scanned_lots(
+        db=db,
+        order_id=order.id,
+        scanned_lots=payload.scanned_lots,
+        order_items_by_pid=items_by_pid,
+        actor_username=current_user.get("username") or "KASIR",
+        note_text=f"Penjualan langsung #{order.order_no} ({order.payment_method})",
+        now=now
+    )
 
     await db.commit()
 
@@ -574,11 +631,6 @@ async def list_orders(
     res = await db.execute(stmt)
     orders = res.scalars().all()
 
-    user_id = current_user.get("user_id")
-    username = current_user.get("sub") or current_user.get("username")
-    perms = await get_effective_user_permissions(user_id, username, db)
-    can_view_revenue = current_user.get("is_superadmin", False) or "pos:view_revenue" in perms
-
     result = []
     for o in orders:
         result.append({
@@ -589,7 +641,8 @@ async def list_orders(
             "status": o.status,
             "total_items": o.total_items,
             "total_scanned": o.total_scanned,
-            "total_amount": o.total_amount if can_view_revenue else None,
+            "total_amount": o.total_amount,
+            "amount_paid": o.amount_paid,
             "payment_method": o.payment_method,
             "cashier_name": o.cashier_name,
             "notes": o.notes,
@@ -602,8 +655,8 @@ async def list_orders(
                     "product_name": it.product_name,
                     "qty_ordered": it.qty_ordered,
                     "qty_scanned": it.qty_scanned,
-                    "unit_price": it.unit_price if can_view_revenue else None,
-                    "subtotal": it.subtotal if can_view_revenue else None
+                    "unit_price": it.unit_price,
+                    "subtotal": it.subtotal
                 }
                 for it in o.items
             ],
@@ -649,7 +702,11 @@ async def create_queue_order(
         total_scanned=0,
         total_amount=total_amount,
         payment_method=payload.payment_method.upper(),
-        amount_paid=total_amount if payload.payment_method.upper() != "UNPAID" else 0,
+        amount_paid=(
+            payload.amount_paid
+            if payload.amount_paid is not None
+            else (total_amount if payload.payment_method.upper() != "UNPAID" else 0)
+        ),
         cashier_id=str(current_user.get("id") or current_user.get("username")),
         cashier_name=current_user.get("full_name") or current_user.get("username"),
         notes=payload.notes,
@@ -658,6 +715,7 @@ async def create_queue_order(
     db.add(order)
     await db.flush()
 
+    items_by_pid: Dict[str, List[POSOrderItem]] = {}
     for item in payload.items:
         order_item = POSOrderItem(
             order_id=order.id,
@@ -669,6 +727,18 @@ async def create_queue_order(
             subtotal=item.qty * item.price
         )
         db.add(order_item)
+        items_by_pid.setdefault(item.product_id, []).append(order_item)
+
+    if payload.scanned_lots:
+        order.total_scanned = await _validate_and_bind_scanned_lots(
+            db=db,
+            order_id=order.id,
+            scanned_lots=payload.scanned_lots,
+            order_items_by_pid=items_by_pid,
+            actor_username=current_user.get("username") or "KASIR",
+            note_text=f"Masuk antrean {order.channel} #{order.order_no}",
+            now=now
+        )
 
     await db.commit()
 
@@ -1162,4 +1232,138 @@ async def get_pos_inventory_summary(
     return {
         "success": True,
         "data": summary
+    }
+
+
+# ==========================================
+# 8. PENGATURAN PEMBAYARAN TOKO (QRIS PNG & REKENING BANK)
+# ==========================================
+
+UPLOAD_POS_DIR = "uploads/pos"
+
+
+def _parse_bank_accounts(raw_json: Optional[str]) -> List[Dict[str, str]]:
+    if not raw_json:
+        return []
+    try:
+        data = json.loads(raw_json)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+async def _get_or_create_payment_setting(db: AsyncSession) -> StorePaymentSetting:
+    res = await db.execute(select(StorePaymentSetting).where(StorePaymentSetting.id == 1))
+    setting = res.scalar_one_or_none()
+    if not setting:
+        setting = StorePaymentSetting(id=1, qris_image_url=None, bank_accounts_json="[]")
+        db.add(setting)
+        await db.commit()
+        await db.refresh(setting)
+    return setting
+
+
+@router.get("/payment-settings")
+async def get_store_payment_settings(
+    _auth: Dict[str, Any] = Depends(require_any_permission("pos:view", "pos:operate", "admin_users:view")),
+    db: AsyncSession = Depends(get_db)
+):
+    setting = await _get_or_create_payment_setting(db)
+    return {
+        "qris_image_url": setting.qris_image_url,
+        "bank_accounts": _parse_bank_accounts(setting.bank_accounts_json),
+        "store_address": setting.store_address or "",
+        "store_phone": setting.store_phone or "",
+        "updated_at": setting.updated_at.isoformat() if setting.updated_at else None,
+        "updated_by": setting.updated_by
+    }
+
+
+@router.put("/payment-settings")
+async def update_store_payment_settings(
+    payload: UpdatePaymentSettingsRequest,
+    current_user: Dict[str, Any] = Depends(require_any_permission("admin_users:update", "admin_roles:update")),
+    db: AsyncSession = Depends(get_db)
+):
+    setting = await _get_or_create_payment_setting(db)
+    cleaned = [
+        {
+            "bank_name": acc.bank_name.strip(),
+            "account_number": acc.account_number.strip(),
+            "account_name": acc.account_name.strip()
+        }
+        for acc in payload.bank_accounts
+        if acc.bank_name.strip() and acc.account_number.strip() and acc.account_name.strip()
+    ]
+    setting.bank_accounts_json = json.dumps(cleaned)
+    if payload.store_address is not None:
+        setting.store_address = payload.store_address.strip() or None
+    if payload.store_phone is not None:
+        setting.store_phone = payload.store_phone.strip() or None
+    setting.updated_at = datetime.utcnow()
+    setting.updated_by = current_user.get("username") or current_user.get("sub") or "ADMIN"
+    await db.commit()
+    await db.refresh(setting)
+    return {
+        "success": True,
+        "qris_image_url": setting.qris_image_url,
+        "bank_accounts": cleaned,
+        "store_address": setting.store_address or "",
+        "store_phone": setting.store_phone or "",
+        "updated_by": setting.updated_by
+    }
+
+
+@router.post("/payment-settings/qris-upload")
+async def upload_store_qris_png(
+    file: UploadFile = File(...),
+    current_user: Dict[str, Any] = Depends(require_any_permission("admin_users:update", "admin_roles:update")),
+    db: AsyncSession = Depends(get_db)
+):
+    MAX_BYTES = 5 * 1024 * 1024
+    content = await file.read(MAX_BYTES + 1024)
+    if len(content) > MAX_BYTES:
+        raise HTTPException(status_code=400, detail="Ukuran file QRIS maksimal 5 MB.")
+    if len(content) < 12:
+        raise HTTPException(status_code=400, detail="File gambar QRIS tidak valid.")
+
+    is_png = content.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpeg = content.startswith(b"\xff\xd8\xff")
+    is_webp = content.startswith(b"RIFF") and b"WEBP" in content[8:16]
+    if not (is_png or is_jpeg or is_webp):
+        raise HTTPException(status_code=400, detail="Format file tidak didukung. Unggah gambar PNG, JPG, atau WebP.")
+
+    try:
+        img = Image.open(io.BytesIO(content))
+        img.load()
+        if img.mode == "CMYK":
+            img = img.convert("RGB")
+    except Exception:
+        raise HTTPException(status_code=400, detail="File gambar QRIS rusak atau tidak valid.")
+
+    os.makedirs(UPLOAD_POS_DIR, exist_ok=True)
+    rel_path = f"{UPLOAD_POS_DIR}/qris_{uuid.uuid4().hex}.png"
+    img.save(rel_path, format="PNG")
+
+    setting = await _get_or_create_payment_setting(db)
+    old_url = setting.qris_image_url
+    if old_url and old_url.startswith(f"/{UPLOAD_POS_DIR}/"):
+        old_real = os.path.realpath(old_url.lstrip("/"))
+        base_real = os.path.realpath(UPLOAD_POS_DIR)
+        if old_real.startswith(base_real + os.sep) and os.path.exists(old_real):
+            try:
+                os.remove(old_real)
+            except Exception:
+                pass
+
+    setting.qris_image_url = f"/{rel_path}"
+    setting.updated_at = datetime.utcnow()
+    setting.updated_by = current_user.get("username") or current_user.get("sub") or "ADMIN"
+    await db.commit()
+    await db.refresh(setting)
+
+    return {
+        "success": True,
+        "qris_image_url": setting.qris_image_url,
+        "bank_accounts": _parse_bank_accounts(setting.bank_accounts_json)
     }

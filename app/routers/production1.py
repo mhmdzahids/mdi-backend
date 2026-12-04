@@ -30,7 +30,7 @@ from ..services.scan_engine import (
     STATION_METADATA,
 )
 from ..database import get_db
-from ..auth import require_role, require_division, get_current_user, is_global_supervisor, require_ppic, verify_supervisor_pin
+from ..auth import require_role, require_division, get_current_user, is_global_supervisor, require_ppic, verify_supervisor_pin, ensure_pic_override
 from ..rbac import require_permission
 from ..audit_logger import log_audit_event
 from ..models import (
@@ -556,6 +556,7 @@ async def scan_out_meat_lot(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_division(["DAGING"]))
 ):
+    ensure_pic_override(current_user)
     clean_code = payload.lot_code.strip().upper()
 
     # Validasi Kategori Barcode (Gatekeeping)
@@ -792,6 +793,7 @@ async def scan_out_dough_lot(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_division(["BUMBU", "DAGING"]))
 ):
+    ensure_pic_override(current_user)
     clean_code = payload.lot_code.strip().upper()
 
     if not clean_code.startswith("AD-"):
@@ -929,6 +931,7 @@ async def scan_out_wrapper_lot(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_division(["KULIT"]))
 ):
+    ensure_pic_override(current_user)
     clean_code = payload.lot_code.strip().upper()
 
     if not clean_code.startswith("KL-"):
@@ -1059,6 +1062,7 @@ async def scan_out_sauce_lot(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_division(["SAOS"]))
 ):
+    ensure_pic_override(current_user)
     clean_code = payload.lot_code.strip().upper()
 
     if not clean_code.startswith("SA-"):
@@ -1472,6 +1476,7 @@ async def scan_out_seasoning_batch(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_division(["BUMBU"]))
 ):
+    ensure_pic_override(current_user)
     try:
         mode = await get_effective_scan_mode(db, "SEASONING_STATION")
         if payload.lot_codes:
@@ -1551,6 +1556,7 @@ async def scan_in_seasoning_batch(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_division(["DAGING"]))
 ):
+    ensure_pic_override(current_user)
     try:
         if payload.lot_codes:
             query = select(LotTracking).where(LotTracking.lot_qr_code.in_(payload.lot_codes))
@@ -2205,20 +2211,36 @@ async def generate_daily_lots_all(
         for lot in created_lots:
             lot.batch_id = batch1.batch_id
 
-        # Update status rencana menjadi PUBLISHED & kunci rencana
+        # Update status rencana menjadi PUBLISHED & sinkronkan target kuantitas
         if not plan:
             plan = ProductionPlan(
                 plan_id=plan_id,
                 plan_date=today_date,
                 target_gilingan=target_gilingan,
+                manual_gilingan=target_gilingan,
+                manual_bumbu=sack_count,
+                target_kulit_bal=wrapper_count,
+                target_saos_bal=sauce_count,
                 target_mika_pax=0,
                 target_vakum_pax=0,
                 status="PUBLISHED",
                 version=2,
-                created_by=op_id
+                created_by=op_id,
+                published_at=datetime.utcnow(),
+                published_by=op_id
             )
             db.add(plan)
         else:
+            if target_gilingan > 0 or not (plan.target_gilingan or 0):
+                plan.target_gilingan = target_gilingan
+            if target_gilingan > 0:
+                plan.manual_gilingan = target_gilingan
+            if sack_count > 0:
+                plan.manual_bumbu = sack_count
+            if wrapper_count > 0:
+                plan.target_kulit_bal = wrapper_count
+            if sauce_count > 0:
+                plan.target_saos_bal = sauce_count
             plan.status = "PUBLISHED"
             plan.published_at = datetime.utcnow()
             plan.published_by = op_id
@@ -2989,14 +3011,34 @@ async def create_supplier_outbound(
                     detail=f"Jumlah pengeluaran ({payload.quantity} {inbound_rec.unit}) melebihi sisa stok yang tersedia ({remaining_stock} {inbound_rec.unit})."
                 )
 
-        # Internal reference code untuk audit trail
-        if payload.lot_qr_code and payload.lot_qr_code.strip():
-            lot_code = payload.lot_qr_code.strip().upper()
+        # Internal reference code unik per transaksi outbound (hindari memakai kode IN-* yang menimpa lot)
+        req_code = (payload.lot_qr_code or "").strip().upper()
+        if req_code and not req_code.startswith("IN-"):
+            lot_code = req_code
         else:
-            stmt_cnt = select(func.count(SupplierOutbound.outbound_id)).where(SupplierOutbound.outbound_date == outbound_date)
-            res_cnt = await db.execute(stmt_cnt)
-            seq = (res_cnt.scalar() or 0) + 1
-            lot_code = f"OUT-{cat_prefix}-{today_code}-{str(seq).zfill(3)}"
+            prefix_pattern = f"OUT-{cat_prefix}-{today_code}-%"
+            stmt_existing = select(SupplierOutbound.lot_qr_code).where(
+                SupplierOutbound.lot_qr_code.like(prefix_pattern)
+            )
+            res_existing = await db.execute(stmt_existing)
+            max_seq = 0
+            for (c_val,) in res_existing.all():
+                if c_val:
+                    try:
+                        max_seq = max(max_seq, int(c_val.rsplit("-", 1)[-1]))
+                    except Exception:
+                        pass
+            stmt_lot_exist = select(LotTracking.lot_qr_code).where(
+                LotTracking.lot_qr_code.like(prefix_pattern)
+            )
+            res_lot_exist = await db.execute(stmt_lot_exist)
+            for (c_val,) in res_lot_exist.all():
+                if c_val:
+                    try:
+                        max_seq = max(max_seq, int(c_val.rsplit("-", 1)[-1]))
+                    except Exception:
+                        pass
+            lot_code = f"OUT-{cat_prefix}-{today_code}-{str(max_seq + 1).zfill(3)}"
 
         # Simpan record outbound
         outbound = SupplierOutbound(
@@ -3560,98 +3602,164 @@ async def get_bumbu_usage_summary(db: AsyncSession, d_start: date, d_end: date) 
 
 
 async def get_all_material_usage_summary(db: AsyncSession, d_start: date, d_end: date) -> Dict[str, Any]:
-    """Mengagregasikan seluruh pemakaian bahan baku (Bumbu, Kulit, Daging) untuk laporan PPIC."""
+    """Mengagregasikan seluruh pengiriman & pemakaian bahan baku per divisi per hari tanpa double counting."""
     dt_start = datetime.combine(d_start, datetime.min.time())
     dt_end = datetime.combine(d_end, datetime.max.time())
 
+    # 1. Ambil seluruh pemakaian bahan pada tanggal/rentang
     stmt = select(MaterialUsage).where(
         or_(
             MaterialUsage.usage_date.between(d_start, d_end),
             MaterialUsage.created_at.between(dt_start, dt_end)
         )
-    ).order_by(MaterialUsage.usage_date.asc(), MaterialUsage.created_at.asc())
+    ).order_by(MaterialUsage.usage_date.asc(), MaterialUsage.created_at.asc(), MaterialUsage.id.asc())
     res = await db.execute(stmt)
     usages = res.scalars().all()
 
-    # Map item_name via SupplierOutbound
-    lot_codes = [u.lot_qr_code for u in usages if u.lot_qr_code]
-    name_map = {}
-    if lot_codes:
-        out_stmt = select(SupplierOutbound.lot_qr_code, SupplierOutbound.item_name).where(
-            SupplierOutbound.lot_qr_code.in_(lot_codes)
-        )
-        out_res = await db.execute(out_stmt)
-        for c_val, n_val in out_res.all():
-            if c_val and n_val:
-                name_map[c_val] = n_val
+    # 2. Ambil seluruh pengeluaran logistik ke divisi produksi pada rentang tanggal
+    out_range_stmt = select(SupplierOutbound).where(
+        SupplierOutbound.outbound_date.between(d_start, d_end)
+    ).order_by(SupplierOutbound.outbound_date.asc(), SupplierOutbound.created_at.asc())
+    out_range_res = await db.execute(out_range_stmt)
+    outbounds_in_range = out_range_res.scalars().all()
 
-    records = []
-    by_division = {
+    # Map metadata outbound untuk seluruh kode lot terkait (baik yang dipakai hari ini maupun dikirim hari ini)
+    lot_codes = list({u.lot_qr_code for u in usages if u.lot_qr_code} | {o.lot_qr_code for o in outbounds_in_range if o.lot_qr_code})
+    outbound_meta: Dict[str, SupplierOutbound] = {}
+    if lot_codes:
+        out_stmt = select(SupplierOutbound).where(SupplierOutbound.lot_qr_code.in_(lot_codes))
+        out_res = await db.execute(out_stmt)
+        for ob in out_res.scalars().all():
+            if ob.lot_qr_code:
+                outbound_meta[ob.lot_qr_code] = ob
+
+    def resolve_div(station_raw: Optional[str], m_type_raw: Optional[str], code: str, ob: Optional[SupplierOutbound] = None):
+        s_id = (station_raw or (ob.target_station if ob else "") or "").upper()
+        m_type = (m_type_raw or (ob.category if ob else "") or "").upper()
+        if "SEASONING" in s_id or "BUMBU" in s_id or (m_type == "BUMBU" and "OUT-BM" in code and "MEAT" not in s_id):
+            return "BUMBU", "Bumbu Sparta"
+        if "WRAPPER" in s_id or "KULIT" in s_id or (m_type == "KULIT" and "ASSEMBLY" not in s_id):
+            return "KULIT", "Kulit Pangsit"
+        if "SAUCE" in s_id or "SAOS" in s_id or (m_type == "SAOS" and "FINISHING" not in s_id):
+            return "SAOS", "Saos Dimsum"
+        if "FINISHING" in s_id or "PACKING" in s_id:
+            return "PACKING", "Meja Packing"
+        if "ASSEMBLY" in s_id or "CETAK" in s_id:
+            return "CETAK", "Meja Cetak"
+        if "MEAT" in s_id or "MIXING" in s_id or m_type == "DAGING" or "OUT-DG" in code or code.startswith("BM-"):
+            return "DAGING", "Daging (Giling & Mix)"
+        if m_type == "KEMASAN":
+            return "PACKING", "Meja Packing"
+        return "DAGING", "Daging (Giling & Mix)"
+
+    def resolve_name(code: str, m_type: Optional[str], ob: Optional[SupplierOutbound]):
+        if ob and ob.item_name:
+            return ob.item_name
+        if code.startswith("BM-"):
+            return "Karung Bumbu Sparta"
+        if code.startswith("KL-"):
+            return "Bal Kulit Pangsit"
+        if code.startswith("DG-") or code.startswith("AD-"):
+            return "Adonan Daging"
+        if code.startswith("SA-"):
+            return "Bal Saos Dimsum"
+        if code.startswith("OUT-BM-"):
+            return "Bahan Bumbu"
+        if code.startswith("OUT-KL-"):
+            return "Bahan Kulit"
+        if code.startswith("OUT-DG-"):
+            return "Bahan Daging"
+        if code.startswith("OUT-SA-"):
+            return "Bahan Saos"
+        if code.startswith("OUT-KM-"):
+            return "Bahan Kemasan"
+        return m_type or "Bahan Baku"
+
+    # Agregasi pemakaian per (tanggal, lot_qr_code) agar pemakaian bertahap di hari yang sama tidak terhitung ganda
+    lot_day_map: Dict[tuple, Dict[str, Any]] = {}
+    for u in usages:
+        code = u.lot_qr_code or f"USAGE-{u.id}"
+        date_str = u.usage_date.isoformat() if u.usage_date else (u.created_at.date().isoformat() if u.created_at else d_start.isoformat())
+        key = (date_str, code)
+        ob = outbound_meta.get(code)
+        div_key, div_label = resolve_div(u.station_id, u.material_type, code, ob)
+        resolved_name = resolve_name(code, u.material_type, ob)
+        action_label = "Di Ruangan" if u.remaining_action == "STORE_IN_ROOM" else "Diretur" if u.remaining_action == "RETURN_TO_FRONTDESK" else (u.remaining_action or "Di Ruangan")
+
+        if key not in lot_day_map:
+            lot_day_map[key] = {
+                "id": u.id,
+                "date": date_str,
+                "lot_qr_code": code,
+                "item_name": resolved_name,
+                "material_type": u.material_type,
+                "station_id": u.station_id,
+                "division": div_key,
+                "division_label": div_label,
+                "initial_quantity": float(u.initial_quantity or 0),
+                "quantity_used": float(u.quantity_used or 0),
+                "remaining_quantity": float(u.remaining_quantity or 0),
+                "unit": (u.unit or "KG").upper(),
+                "remaining_action": action_label,
+                "notes": u.notes or "-",
+                "operator_id": u.operator_id or "-",
+                "records_count": 1
+            }
+        else:
+            existing = lot_day_map[key]
+            existing["quantity_used"] = round(existing["quantity_used"] + float(u.quantity_used or 0), 2)
+            existing["remaining_quantity"] = float(u.remaining_quantity or 0)
+            existing["remaining_action"] = action_label
+            existing["records_count"] += 1
+            if u.notes:
+                existing["notes"] = u.notes
+
+    # Sertakan barang yang sudah disalurkan PPIC ke divisi pada hari tsb namun belum diklik 'Gunakan'
+    for ob in outbounds_in_range:
+        t_norm = normalize_station_id(ob.target_station) if ob.target_station else None
+        if not t_norm or t_norm in ["NONE", "UMUM"]:
+            continue
+        code = ob.lot_qr_code or f"OUT-{ob.outbound_id}"
+        date_str = ob.outbound_date.isoformat() if ob.outbound_date else d_start.isoformat()
+        key = (date_str, code)
+        if key not in lot_day_map:
+            div_key, div_label = resolve_div(ob.target_station, ob.category, code, ob)
+            qty_val = float(ob.quantity or 0)
+            lot_day_map[key] = {
+                "id": f"out-{ob.outbound_id}",
+                "date": date_str,
+                "lot_qr_code": code,
+                "item_name": ob.item_name or resolve_name(code, ob.category, ob),
+                "material_type": ob.category,
+                "station_id": t_norm,
+                "division": div_key,
+                "division_label": div_label,
+                "initial_quantity": qty_val,
+                "quantity_used": 0.0,
+                "remaining_quantity": qty_val,
+                "unit": (ob.unit or "KG").upper(),
+                "remaining_action": "Belum dicatat",
+                "notes": ob.notes or "-",
+                "operator_id": ob.dispatched_by or "PPIC-AYU",
+                "records_count": 0
+            }
+
+    records = sorted(lot_day_map.values(), key=lambda x: (x["date"], str(x["lot_qr_code"])))
+    by_division: Dict[str, List[Dict[str, Any]]] = {
+        "DAGING": [],
         "BUMBU": [],
         "KULIT": [],
-        "DAGING": []
+        "SAOS": [],
+        "CETAK": [],
+        "PACKING": []
     }
+    for rec in records:
+        if rec["division"] in by_division:
+            by_division[rec["division"]].append(rec)
 
-    for u in usages:
-        code = u.lot_qr_code or ""
-        resolved_name = name_map.get(code)
-        if not resolved_name:
-            if code.startswith("BM-"):
-                resolved_name = "Karung Bumbu Sparta"
-            elif code.startswith("KL-"):
-                resolved_name = "Bal Kulit Pangsit"
-            elif code.startswith("DG-") or code.startswith("AD-"):
-                resolved_name = "Adonan Daging"
-            elif code.startswith("OUT-BM-"):
-                resolved_name = "Bahan Bumbu"
-            elif code.startswith("OUT-KL-"):
-                resolved_name = "Bahan Kulit"
-            elif code.startswith("OUT-DG-"):
-                resolved_name = "Bahan Daging"
-            else:
-                resolved_name = u.material_type or "Bahan Baku"
-
-        # Tentukan divisi
-        m_type = (u.material_type or "").upper()
-        s_id = (u.station_id or "").upper()
-        if "SEASONING" in s_id or "BUMBU" in s_id or (m_type == "BUMBU" and "OUT-BM" in code):
-            div_key = "BUMBU"
-            div_label = "Bumbu Sparta"
-        elif "WRAPPER" in s_id or "KULIT" in s_id or m_type == "KULIT" or "OUT-KL" in code:
-            div_key = "KULIT"
-            div_label = "Kulit Pangsit"
-        elif "MEAT" in s_id or "MIXING" in s_id or m_type == "DAGING" or "OUT-DG" in code or code.startswith("BM-"):
-            div_key = "DAGING"
-            div_label = "Daging (Giling & Mix)"
-        else:
-            div_key = m_type if m_type in by_division else "DAGING"
-            div_label = div_key
-
-        rec = {
-            "id": u.id,
-            "date": u.usage_date.isoformat() if u.usage_date else d_start.isoformat(),
-            "lot_qr_code": code,
-            "item_name": resolved_name,
-            "material_type": u.material_type,
-            "station_id": u.station_id,
-            "division": div_key,
-            "division_label": div_label,
-            "initial_quantity": float(u.initial_quantity or 0),
-            "quantity_used": float(u.quantity_used or 0),
-            "remaining_quantity": float(u.remaining_quantity or 0),
-            "unit": (u.unit or "KG").upper(),
-            "remaining_action": "Di Ruangan" if u.remaining_action == "STORE_IN_ROOM" else "Diretur" if u.remaining_action == "RETURN_TO_FRONTDESK" else (u.remaining_action or "Di Ruangan"),
-            "notes": u.notes or "-",
-            "operator_id": u.operator_id or "-"
-        }
-        records.append(rec)
-        if div_key in by_division:
-            by_division[div_key].append(rec)
-
-    # Aggregated summary by item_name + unit
     summary_by_item = {}
     for r in records:
-        k = f"{r['item_name']}___{r['unit']}"
+        k = f"{r['item_name']}___{r['unit']}___{r['division']}"
         if k not in summary_by_item:
             summary_by_item[k] = {
                 "item_name": r["item_name"],
@@ -3663,9 +3771,9 @@ async def get_all_material_usage_summary(db: AsyncSession, d_start: date, d_end:
                 "total_remaining": 0.0,
                 "records_count": 0
             }
-        summary_by_item[k]["total_initial"] += r["initial_quantity"]
-        summary_by_item[k]["total_used"] += r["quantity_used"]
-        summary_by_item[k]["total_remaining"] += r["remaining_quantity"]
+        summary_by_item[k]["total_initial"] = round(summary_by_item[k]["total_initial"] + r["initial_quantity"], 2)
+        summary_by_item[k]["total_used"] = round(summary_by_item[k]["total_used"] + r["quantity_used"], 2)
+        summary_by_item[k]["total_remaining"] = round(summary_by_item[k]["total_remaining"] + r["remaining_quantity"], 2)
         summary_by_item[k]["records_count"] += 1
 
     return {
@@ -4046,7 +4154,7 @@ async def get_daily_recap(
         bumbu_usage_range = await get_bumbu_usage_summary(db, d_start, d_end)
         raw_material_usage_range = await get_all_material_usage_summary(db, d_start, d_end)
 
-        for div_k in ["BUMBU", "KULIT", "DAGING"]:
+        for div_k in ["BUMBU", "KULIT", "DAGING", "SAOS", "CETAK", "PACKING"]:
             if div_k in divisions_dict:
                 divisions_dict[div_k]["raw_materials"] = raw_material_usage_range["by_division"].get(div_k, [])
 
@@ -4345,7 +4453,7 @@ async def get_daily_recap(
     bumbu_usage_single = await get_bumbu_usage_summary(db, target_date, target_date)
     raw_material_usage_single = await get_all_material_usage_summary(db, target_date, target_date)
 
-    for div_k in ["BUMBU", "KULIT", "DAGING"]:
+    for div_k in ["BUMBU", "KULIT", "DAGING", "SAOS", "CETAK", "PACKING"]:
         if div_k in divisions_single_dict:
             divisions_single_dict[div_k]["raw_materials"] = raw_material_usage_single["by_division"].get(div_k, [])
 

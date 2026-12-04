@@ -48,9 +48,10 @@ app.include_router(pos.router, prefix="/api/v1")
 app.include_router(public_buyer.router, prefix="/api/v1")
 app.include_router(promotions.router, prefix="/api/v1", dependencies=[Depends(get_current_user)])
 
-# Static Files untuk upload foto katalog produk & banner promosi
+# Static Files untuk upload foto katalog produk, banner promosi, dan QRIS toko
 os.makedirs("uploads/products", exist_ok=True)
 os.makedirs("uploads/banners", exist_ok=True)
+os.makedirs("uploads/pos", exist_ok=True)
 app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
 
 
@@ -92,6 +93,8 @@ async def on_startup():
             "ALTER TABLE production_plans ADD COLUMN published_by TEXT",
             "ALTER TABLE production_plans ADD COLUMN updated_at DATETIME",
             "ALTER TABLE supplier_inbounds ADD COLUMN has_qr BOOLEAN DEFAULT 1",
+            "ALTER TABLE store_payment_settings ADD COLUMN store_address VARCHAR(255)",
+            "ALTER TABLE store_payment_settings ADD COLUMN store_phone VARCHAR(60)",
         ]
         for m in migrations:
             try:
